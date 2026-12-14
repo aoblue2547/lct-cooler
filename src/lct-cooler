@@ -1,0 +1,340 @@
+#!/usr/bin/python3
+"""
+Controller for the external water cooling unit (BLE name "CoolingSystem LCT22002")
+used with Mouse Computer G-Tune laptops.
+
+The unit is driven over Bluetooth LE (Nordic UART service). It only runs pump/fan
+while a host stays connected and has sent the settings, so this program stays
+resident, keeps the connection open and reconnects when it drops.
+
+Protocol taken from TUXEDO Control Center (GPL-3.0), src/e-app/LCT21001.ts.
+
+Settings: /etc/lct-cooler.conf by default (see DEFAULT_CONFIG below or run
+`lct-cooler --print-default-config`). Send SIGHUP (systemctl reload) to re-read it.
+"""
+import argparse
+import configparser
+import re
+import signal
+import sys
+import time
+
+import dbus
+
+BLUEZ = "org.bluez"
+UART_TX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+MODELS = ("LCT21001", "LCT22002")
+
+CMD_RESET, CMD_FAN, CMD_PUMP, CMD_RGB = 0x19, 0x1B, 0x1C, 0x1E
+PUMP_VOLTAGE = {11: 0x00, 12: 0x01, 7: 0x02, 8: 0x03}
+LED_MODE = {"static": 0x00, "breathe": 0x01, "colorful": 0x02, "breathecolor": 0x03}
+
+EXIT_CONFIG = 2  # matches RestartPreventExitStatus= in the unit
+POLL_INTERVAL_SEC = 5
+RETRY_MIN_SEC, RETRY_MAX_SEC = 5, 60
+
+DEFAULT_CONFIG_PATH = "/etc/lct-cooler.conf"
+DEFAULT_CONFIG = """\
+[cooler]
+# Bluetooth address of the unit. Empty = auto-detect by name (LCT21001/LCT22002)
+address =
+
+# Fan speed in percent (0-100). 0 = fan off
+fan = 50
+
+# Pump duty in percent (0-100) and voltage (7, 8, 11 or 12). pump = 0 -> pump off
+pump = 60
+pump_voltage = 8
+
+# LED: on/off, mode = static / breathe / colorful / breathecolor, color = R,G,B
+led = on
+led_mode = colorful
+led_color = 0,255,255
+"""
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+class ConfigError(Exception):
+    pass
+
+
+def load_config(path):
+    cp = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+    cp.read_string(DEFAULT_CONFIG)
+    known = set(cp["cooler"])
+    try:
+        with open(path) as f:
+            cp.read_file(f)
+    except FileNotFoundError:
+        log(f"{path} not found, using built-in defaults")
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e.strerror}") from None
+    except (configparser.Error, UnicodeDecodeError) as e:
+        raise ConfigError(f"{path}: {' '.join(str(e).split())}") from None
+
+    for section in cp.sections():
+        if section != "cooler":
+            log(f"warning: {path}: section [{section}] ignored (settings belong in [cooler])")
+    c = cp["cooler"]
+    for key in c:
+        if key not in known:
+            log(f"warning: {path}: unknown key '{key}' ignored")
+
+    def bad(key, expected):
+        return ConfigError(f"{path}: {key} must be {expected}, got '{c[key]}'")
+
+    def integer(key, expected, valid):
+        try:
+            v = int(c[key])
+        except ValueError:
+            raise bad(key, expected) from None
+        if not valid(v):
+            raise bad(key, expected)
+        return v
+
+    def percent(key):
+        return integer(key, "a number from 0 to 100", lambda v: 0 <= v <= 100)
+
+    address = c["address"].upper()
+    if address and not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", address):
+        raise bad("address", "empty or a Bluetooth address like AA:BB:CC:DD:EE:FF")
+    voltages = ", ".join(str(v) for v in sorted(PUMP_VOLTAGE))
+    voltage = integer("pump_voltage", f"one of {voltages}", lambda v: v in PUMP_VOLTAGE)
+    try:
+        led = c.getboolean("led")
+    except ValueError:
+        raise bad("led", "on or off") from None
+    mode = c["led_mode"].lower()
+    if mode not in LED_MODE:
+        raise bad("led_mode", f"one of {', '.join(LED_MODE)}")
+    try:
+        rgb = [int(x) for x in c["led_color"].split(",")]
+    except ValueError:
+        rgb = []
+    if len(rgb) != 3 or not all(0 <= x <= 255 for x in rgb):
+        raise bad("led_color", "R,G,B with each 0-255")
+    return {
+        "address": address,
+        "fan": percent("fan"),
+        "pump": percent("pump"),
+        "pump_voltage": voltage,
+        "led": led,
+        "led_mode": mode,
+        "led_color": rgb,
+    }
+
+
+class Cooler:
+    def __init__(self, cfg, keep_going=lambda: True):
+        self.cfg = cfg
+        self.keep_going = keep_going
+        self.bus = dbus.SystemBus()
+        self.om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
+        self.dev_path = None
+        self.tx = None
+
+    # ---- discovery / connection -------------------------------------------------
+    def _objects(self):
+        return self.om.GetManagedObjects()
+
+    def _adapter(self):
+        for path, ifaces in self._objects().items():
+            if "org.bluez.Adapter1" in ifaces:
+                return path
+        raise RuntimeError("no Bluetooth adapter found")
+
+    def _find_device(self):
+        for path, ifaces in self._objects().items():
+            dev = ifaces.get("org.bluez.Device1")
+            if not dev:
+                continue
+            addr = str(dev.get("Address", "")).upper()
+            name = str(dev.get("Name", dev.get("Alias", "")))
+            if self.cfg["address"]:
+                if addr == self.cfg["address"]:
+                    return path, name
+            elif any(m in name.upper() for m in MODELS):
+                return path, name
+        return None, None
+
+    def _discover(self, timeout_sec=30):
+        adapter = dbus.Interface(self.bus.get_object(BLUEZ, self._adapter()), "org.bluez.Adapter1")
+        try:
+            adapter.SetDiscoveryFilter({"Transport": "le"})
+        except dbus.DBusException:
+            pass
+        try:
+            adapter.StartDiscovery()
+        except dbus.DBusException as e:
+            raise RuntimeError(f"cannot scan (is Bluetooth turned on?): {e.get_dbus_message()}") from None
+        try:
+            end = time.monotonic() + timeout_sec
+            while time.monotonic() < end and self.keep_going():
+                path, name = self._find_device()
+                if path:
+                    return path, name
+                time.sleep(1)
+            return None, None
+        finally:
+            try:
+                adapter.StopDiscovery()
+            except dbus.DBusException:
+                pass
+
+    def _dev_prop(self, prop):
+        props = dbus.Interface(self.bus.get_object(BLUEZ, self.dev_path), "org.freedesktop.DBus.Properties")
+        return props.Get("org.bluez.Device1", prop)
+
+    def is_connected(self):
+        if not self.dev_path or not self.tx:
+            return False
+        try:
+            return bool(self._dev_prop("Connected"))
+        except dbus.DBusException:
+            return False
+
+    def connect(self):
+        self.tx = self.dev_path = None
+        path, name = self._find_device()
+        if not path:
+            log("searching for cooling unit...")
+            path, name = self._discover()
+        if not path:
+            raise RuntimeError("cooling unit not found (is it powered and plugged in?)")
+        self.dev_path = path
+        log(f"connecting to {name} ({path})")
+        dev = dbus.Interface(self.bus.get_object(BLUEZ, path), "org.bluez.Device1")
+        dev.Connect(timeout=20)
+        end = time.monotonic() + 15
+        while not bool(self._dev_prop("ServicesResolved")):
+            if time.monotonic() > end:
+                raise RuntimeError("GATT services not resolved")
+            time.sleep(0.5)
+        for opath, ifaces in self._objects().items():
+            ch = ifaces.get("org.bluez.GattCharacteristic1")
+            if ch and opath.startswith(path + "/") and str(ch["UUID"]).lower() == UART_TX:
+                self.tx = dbus.Interface(self.bus.get_object(BLUEZ, opath), "org.bluez.GattCharacteristic1")
+                break
+        if not self.tx:
+            raise RuntimeError("UART TX characteristic not found")
+        log("connected")
+
+    def disconnect(self, reset=True):
+        if reset and self.is_connected():
+            try:
+                self._write(CMD_RESET, 0x00, 0x01)
+            except dbus.DBusException as e:
+                log("reset failed:", e.get_dbus_message())
+        self.tx = None
+        if self.dev_path:
+            # Also cancels a Connect() that BlueZ is still working on.
+            try:
+                dbus.Interface(self.bus.get_object(BLUEZ, self.dev_path), "org.bluez.Device1").Disconnect()
+            except dbus.DBusException:
+                pass
+
+    # ---- commands -----------------------------------------------------------------
+    def _write(self, cmd, *payload):
+        data = [0xFE, cmd, *payload]
+        data += [0x00] * (7 - len(data)) + [0xEF]
+        self.tx.WriteValue(dbus.Array([dbus.Byte(b) for b in data], signature="y"), {"type": "request"})
+
+    def apply(self):
+        c = self.cfg
+        if c["pump"] > 0:
+            self._write(CMD_PUMP, 0x01, c["pump"], PUMP_VOLTAGE[c["pump_voltage"]])
+        else:
+            self._write(CMD_PUMP, 0x00)
+        if c["fan"] > 0:
+            self._write(CMD_FAN, 0x01, c["fan"])
+        else:
+            self._write(CMD_FAN, 0x00)
+        if c["led"]:
+            r, g, b = c["led_color"]
+            self._write(CMD_RGB, 0x01, r, g, b, LED_MODE[c["led_mode"]])
+        else:
+            self._write(CMD_RGB, 0x00)
+        log(f"applied: pump {c['pump']}% @ {c['pump_voltage']}V, fan {c['fan']}%, "
+            f"LED {'on (' + c['led_mode'] + ')' if c['led'] else 'off'}")
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Keep the external water cooling unit running over Bluetooth LE.")
+    ap.add_argument("-c", "--config", default=DEFAULT_CONFIG_PATH,
+                    help=f"settings file (default: {DEFAULT_CONFIG_PATH})")
+    ap.add_argument("--print-default-config", action="store_true",
+                    help="print the default settings file and exit")
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.print_default_config:
+        sys.stdout.write(DEFAULT_CONFIG)
+        return 0
+
+    stop_requested = reload_requested = False
+
+    def on_stop(*_):
+        nonlocal stop_requested
+        stop_requested = True
+
+    def on_reload(*_):
+        nonlocal reload_requested
+        reload_requested = True
+
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGHUP, on_reload)
+
+    def pause(seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not stop_requested and not reload_requested:
+            time.sleep(0.5)
+
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as e:
+        print(f"lct-cooler: {e}", file=sys.stderr, flush=True)
+        return EXIT_CONFIG
+    cooler = Cooler(cfg, keep_going=lambda: not stop_requested)
+
+    retry_sec = RETRY_MIN_SEC
+    while not stop_requested:
+        try:
+            if reload_requested:
+                reload_requested = False
+                try:
+                    cooler.cfg = load_config(args.config)
+                except ConfigError as e:
+                    log(f"reload failed, keeping the previous settings: {e}")
+                else:
+                    log("settings reloaded")
+                    if cooler.is_connected():
+                        cooler.apply()
+            if not cooler.is_connected():
+                if cooler.tx:
+                    log("connection lost")
+                cooler.connect()
+                cooler.apply()
+                retry_sec = RETRY_MIN_SEC
+            pause(POLL_INTERVAL_SEC)
+        except (dbus.DBusException, RuntimeError) as e:
+            if stop_requested:
+                break
+            msg = e.get_dbus_message() if isinstance(e, dbus.DBusException) else str(e)
+            log(f"error: {msg}; retrying in {retry_sec}s")
+            cooler.disconnect(reset=False)
+            pause(retry_sec)
+            retry_sec = min(retry_sec * 2, RETRY_MAX_SEC)
+
+    log("stopping: resetting unit and disconnecting")
+    cooler.disconnect(reset=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
